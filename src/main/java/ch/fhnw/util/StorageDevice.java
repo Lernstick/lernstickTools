@@ -14,6 +14,7 @@ import java.util.logging.Logger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.xml.parsers.ParserConfigurationException;
+import org.freedesktop.dbus.Path;
 import org.freedesktop.dbus.exceptions.DBusException;
 import org.xml.sax.SAXException;
 
@@ -111,6 +112,7 @@ public class StorageDevice implements Comparable<StorageDevice> {
     private static final ResourceBundle STRINGS
             = ResourceBundle.getBundle("ch/fhnw/util/Strings");
     private final String device;
+    private final Type type;
     private String vendor;
     private String model;
     private String revision;
@@ -119,8 +121,8 @@ public class StorageDevice implements Comparable<StorageDevice> {
     private String raidLevel;
     private int raidDeviceCount;
     private boolean removable;
+    private boolean systemInternal;
     private long size;
-    private final Type type;
     private List<Partition> partitions;
     private EfiUpgradeVariant efiUpgradeVariant;
     private SystemUpgradeVariant systemUpgradeVariant;
@@ -154,8 +156,6 @@ public class StorageDevice implements Comparable<StorageDevice> {
             LOGGER.log(Level.WARNING, "", ex);
         }
 
-        boolean systemInternal = false;
-
         if (DbusTools.DBUS_VERSION == DbusTools.DbusVersion.V1) {
             vendor = DbusTools.getStringProperty(device, "DriveVendor");
             model = DbusTools.getStringProperty(device, "DriveModel");
@@ -186,8 +186,10 @@ public class StorageDevice implements Comparable<StorageDevice> {
                     if (driveObjectPath.equals("/")) {
                         // raid device
                         raid = true;
-                        String raidObjectPath = DbusTools.getDevicePathProperty(
-                                device, blockInterfaceName, "MDRaid").toString();
+                        Path mdRaidPathProperty
+                                = DbusTools.getDevicePathProperty(
+                                        device, blockInterfaceName, "MDRaid");
+                        String raidObjectPath = mdRaidPathProperty.toString();
                         String raidInterface = "org.freedesktop.UDisks2.MDRaid";
                         raidLevel = DbusTools.getStringProperty(
                                 raidObjectPath, raidInterface, "Level");
@@ -209,7 +211,8 @@ public class StorageDevice implements Comparable<StorageDevice> {
                         size = DbusTools.getLongProperty(
                                 driveObjectPath, driveInterface, "Size");
                         connectionInterface = DbusTools.getStringProperty(
-                                driveObjectPath, driveInterface, "ConnectionBus");
+                                driveObjectPath, driveInterface,
+                                "ConnectionBus");
                         isOpticalDisc = DbusTools.getBooleanProperty(
                                 driveObjectPath, driveInterface, "Optical");
                     }
@@ -372,6 +375,17 @@ public class StorageDevice implements Comparable<StorageDevice> {
         return removable;
     }
 
+    /**
+     * returns <code>true</code>, if this device is system internal,
+     * <code>false</code> otherwise
+     *
+     * @return <code>true</code>, if this device is system internal,
+     * <code>false</code> otherwise
+     */
+    public boolean isSystemInternal() {
+        return systemInternal;
+    }
+    
     /**
      * returns <code>true</code>, if this device is a RAID, <code>false</code>
      * otherwise
