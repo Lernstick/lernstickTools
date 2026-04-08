@@ -24,10 +24,10 @@ import org.xml.sax.SAXException;
 public class Partition {
 
     /**
-     * The label used for efi partitions.
-     * This label is visible when booting on a Mac or when inserting the storage
-     * media in a running Windows system. Therefore we no longer use our more
-     * generic legacy labels like "boot" or "EFI" but a branded label instead.
+     * The label used for efi partitions. This label is visible when booting on
+     * a Mac or when inserting the storage media in a running Windows system.
+     * Therefore we no longer use our more generic legacy labels like "boot" or
+     * "EFI" but a branded label instead.
      */
     public final static String EFI_LABEL = "Lernstick";
     /**
@@ -1018,6 +1018,21 @@ public class Partition {
         return !isLuksSlotUsed(slot);
     }
 
+    /**
+     * Returns the LUKS mapping name (used in /dev/mapper/) for this partition.
+     *
+     * @return the LUKS mapping name (used in /dev/mapper/) for this partition
+     * @throws IOException if creating the checker script fails
+     */
+    public String getLUKSMappingName() throws IOException {
+        String script = "#!/bin/sh\n"
+                + "lsblk -nl -o NAME,TYPE /dev/" + deviceAndNumber
+                + " | " + "grep crypt$ | awk '{ print $1 }'";
+        ProcessExecutor executor = new ProcessExecutor(true);
+        executor.executeScript(true, true, script);
+        return executor.getStdOut().stripTrailing();
+    }
+
     private Partition(String device, String number) throws DBusException {
 
         LOGGER.log(Level.FINE, "\n"
@@ -1098,15 +1113,6 @@ public class Partition {
         LOGGER.log(Level.INFO,
                 "clearTextObjectPath: \"{0}\"", clearTextObjectPath);
         return clearTextObjectPath;
-    }
-
-    private String getLUKSMappingName() throws IOException {
-        String script = "#!/bin/sh\n"
-                + "lsblk -nl -o NAME,TYPE /dev/" + deviceAndNumber
-                + " | " + "grep crypt$ | awk '{ print $1 }'";
-        ProcessExecutor executor = new ProcessExecutor(true);
-        executor.executeScript(true, true, script);
-        return executor.getStdOut().stripTrailing();
     }
 
     private String getBlockDevice() throws IOException {
