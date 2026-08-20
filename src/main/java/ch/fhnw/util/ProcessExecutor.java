@@ -212,7 +212,7 @@ public class ProcessExecutor {
                     + "    starting command: {2}",
                     new Object[]{
                         Thread.currentThread().getName(),
-                        Thread.currentThread().getId(),
+                        Thread.currentThread().threadId(),
                         commandString});
         }
 
@@ -241,7 +241,7 @@ public class ProcessExecutor {
                     + "    exitValue = {3}",
                     new Object[]{
                         Thread.currentThread().getName(),
-                        Thread.currentThread().getId(),
+                        Thread.currentThread().threadId(),
                         commandString, exitValue});
             // wait for readers to finish...
             if (storeStdOut) {
