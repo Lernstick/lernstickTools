@@ -34,6 +34,21 @@ public class Partition {
      * the label used for persistence partitions
      */
     public final static String PERSISTENCE_LABEL = "persistence";
+
+    /**
+     * The LUKS slots we use
+     */
+    public enum LuksSlots {
+
+        /**
+         * the slot for the personal password
+         */
+        PERSONAL,
+        /**
+         * the slot for the secondary password
+         */
+        SECONDARY
+    }
     private final static String[] LEGACY_PERSISTENCE_LABELS = new String[]{
         "live-rw"
     };
@@ -956,7 +971,8 @@ public class Partition {
 
     public boolean addSecondaryLuksPassword(
             String existingPassword, String newPassword) throws IOException {
-        return addLuksPassword(existingPassword, 1, newPassword);
+        return addLuksPassword(existingPassword,
+                LuksSlots.SECONDARY.ordinal(), newPassword);
     }
 
     public boolean addLuksPassword(
@@ -969,7 +985,7 @@ public class Partition {
                 + "trap \"rm $KEYFILE\" EXIT\n"
                 + "echo -n \"" + newPassword + "\"" + " > $KEYFILE\n"
                 + "echo \"" + existingPassword + "\" | " + CRYPTSETUP
-                + "luksAddKey --key-slot 1 /dev/" + deviceAndNumber
+                + "luksAddKey --key-slot " + slot + " /dev/" + deviceAndNumber
                 + " $KEYFILE\n";
 
         ProcessExecutor processExecutor = new ProcessExecutor(false);
@@ -997,7 +1013,7 @@ public class Partition {
     }
 
     public boolean killSecondaryLuksSlot() throws IOException {
-        return killLuksSlot(1);
+        return killLuksSlot(LuksSlots.SECONDARY.ordinal());
     }
 
     public boolean killLuksSlot(int slot) throws IOException {
