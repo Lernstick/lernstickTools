@@ -971,22 +971,20 @@ public class Partition {
 
     public boolean addSecondaryLuksPassword(
             String existingPassword, String newPassword) throws IOException {
-        return addLuksPassword(existingPassword,
-                LuksSlots.SECONDARY.ordinal(), newPassword);
+        return addLuksPassword(LuksSlots.SECONDARY.ordinal(),
+                existingPassword, newPassword);
     }
 
-    public boolean addLuksPassword(
-            String existingPassword, int slot, String newPassword)
+    public boolean addLuksPassword(int slot,
+            String existingPassword, String newPassword)
             throws IOException {
 
-        String script = "#!/bin/sh\n"
-                + "set -e\n"
-                + "KEYFILE=$(mktemp)\n"
-                + "trap \"rm $KEYFILE\" EXIT\n"
-                + "echo -n \"" + newPassword + "\"" + " > $KEYFILE\n"
-                + "echo \"" + existingPassword + "\" | " + CRYPTSETUP
-                + "luksAddKey --key-slot " + slot + " /dev/" + deviceAndNumber
-                + " $KEYFILE\n";
+        String script = "#!/bin/bash\n"
+                + CRYPTSETUP + "luksAddKey"
+                + " --key-slot " + slot
+                + " --key-file <(printf '%s' \"" + existingPassword + "\")"
+                + " /dev/" + deviceAndNumber
+                + " <(printf '%s' \"" + newPassword + "\")";
 
         ProcessExecutor processExecutor = new ProcessExecutor(false);
         int returnValue = processExecutor.executeScript(script);
@@ -997,14 +995,12 @@ public class Partition {
     public boolean changeLuksPassword(int slot,
             String oldPassword, String newPassword) throws IOException {
 
-        String script = "#!/bin/sh\n"
-                + "set -e\n"
-                + "KEYFILE=$(mktemp)\n"
-                + "trap \"rm $KEYFILE\" EXIT\n"
-                + "echo -n \"" + newPassword + "\"" + " > $KEYFILE\n"
-                + "echo \"" + oldPassword + "\" | " + CRYPTSETUP
-                + "luksChangeKey --key-slot " + slot
-                + " /dev/" + deviceAndNumber + " $KEYFILE";
+        String script = "#!/bin/bash\n"
+                + CRYPTSETUP + "luksChangeKey"
+                + " --key-slot " + slot
+                + " --key-file <(printf '%s' \"" + oldPassword + "\")"
+                + " /dev/" + deviceAndNumber
+                + " <(printf '%s' \"" + newPassword + "\")";
 
         ProcessExecutor processExecutor = new ProcessExecutor(false);
         int returnValue = processExecutor.executeScript(script);
