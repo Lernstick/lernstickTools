@@ -3,6 +3,7 @@ package ch.fhnw.util;
 import java.io.File;
 import java.io.FilenameFilter;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -49,6 +50,11 @@ public class Partition {
          */
         SECONDARY
     }
+
+    /**
+     * The default LUKS password
+     */
+    public final static String DEFAULT_LUKS_PASSWORD = "live";
     private final static String[] LEGACY_PERSISTENCE_LABELS = new String[]{
         "live-rw"
     };
@@ -1006,6 +1012,38 @@ public class Partition {
         int returnValue = processExecutor.executeScript(script);
 
         return returnValue == 0;
+    }
+
+    public boolean usesDefaultLuksPassword()
+            throws IOException, InterruptedException {
+        return testLuksPassword(0, DEFAULT_LUKS_PASSWORD);
+    }
+    
+    public boolean testLuksPassword(int slot, String password)
+            throws IOException, InterruptedException {
+
+        Process process = new ProcessBuilder(
+                "cryptsetup",
+                "open",
+                "--test-passphrase",
+                "--key-slot", Integer.toString(slot),
+                "--key-file=-",
+                "/dev/" + deviceAndNumber
+        ).start();
+
+        try {
+            process.getOutputStream().write(password.getBytes());
+            process.getOutputStream().close();
+
+            // consume stderr so that cryptsetup doesn't block
+            process.getErrorStream().transferTo(
+                    OutputStream.nullOutputStream());
+
+            return process.waitFor() == 0;
+
+        } finally {
+            process.destroyForcibly();
+        }
     }
 
     public boolean killSecondaryLuksSlot() throws IOException {
