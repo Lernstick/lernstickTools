@@ -49,12 +49,10 @@ public class Partition {
          * the slot for the secondary password
          */
         SECONDARY,
-
         /**
          * the slot for the password that opens an alternative data subvolume
          */
         ALTERNATIVE,
-
         /**
          * the slot for the duress password
          */
@@ -969,7 +967,11 @@ public class Partition {
     }
 
     public boolean isSecondaryPasswordSet() {
-        return isLuksSlotUsed(1);
+        return isLuksSlotUsed(LuksSlots.SECONDARY.ordinal());
+    }
+
+    public boolean isDuressPasswordSet() {
+        return isLuksSlotUsed(LuksSlots.DURESS.ordinal());
     }
 
     public boolean isLuksSlotUsed(int slot) {
@@ -1034,7 +1036,7 @@ public class Partition {
             throws IOException, InterruptedException {
         return testLuksPassword(0, DEFAULT_LUKS_PASSWORD);
     }
-    
+
     public boolean testLuksPassword(int slot, String password)
             throws IOException, InterruptedException {
 
@@ -1064,6 +1066,10 @@ public class Partition {
 
     public boolean killSecondaryLuksSlot() throws IOException {
         return killLuksSlot(LuksSlots.SECONDARY.ordinal());
+    }
+
+    public boolean killDuressLuksSlot() throws IOException {
+        return killLuksSlot(LuksSlots.DURESS.ordinal());
     }
 
     public boolean killLuksSlot(int slot) throws IOException {
