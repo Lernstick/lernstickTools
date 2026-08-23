@@ -48,7 +48,17 @@ public class Partition {
         /**
          * the slot for the secondary password
          */
-        SECONDARY
+        SECONDARY,
+
+        /**
+         * the slot for the password that opens an alternative data subvolume
+         */
+        ALTERNATIVE,
+
+        /**
+         * the slot for the duress password
+         */
+        DURESS
     }
 
     /**
@@ -979,6 +989,12 @@ public class Partition {
             String existingPassword, String newPassword) throws IOException {
         return addLuksPassword(LuksSlots.SECONDARY.ordinal(),
                 existingPassword, newPassword);
+    }
+
+    public boolean addDuressLuksPassword(
+            String existingPassword, String duressPassword) throws IOException {
+        return addLuksPassword(LuksSlots.DURESS.ordinal(),
+                existingPassword, duressPassword);
     }
 
     public boolean addLuksPassword(int slot,
