@@ -7,6 +7,7 @@ import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Matcher;
@@ -90,6 +91,8 @@ public class Partition {
     private Boolean isSystemPartition;
     private Long usedSpace;
     private StorageDevice storageDevice;
+    private List<String> lastPersistencePartitionPasswords;
+    private Boolean lastPersistencePartitionResult;
 
     /**
      * creates a new Partition
@@ -703,9 +706,11 @@ public class Partition {
 
         if (success) {
             if ((!keepLuksOpen) && isLuksEncrypted()) {
-                ProcessExecutor processExecutor = new ProcessExecutor(true);
-                processExecutor.executeProcess(true, true,
-                        "cryptsetup", "luksClose", getLUKSMappingName());
+                try {
+                    luksClose();
+                } catch (IOException ex) {
+                    LOGGER.log(Level.WARNING, "", ex);
+                }
             }
         } else {
             LOGGER.log(Level.SEVERE, "Could not umount /dev/{0}", blockDevice);
@@ -809,11 +814,112 @@ public class Partition {
      * returns <code>true</code>, if this partition is a Debian Live persistence
      * partition, <code>false</code> otherwise
      *
+     * <p>
+     * If this is a LUKS encrypted partition and the mapping is closed, it is
+     * tried to decrypt with the default LUKS password (only). The mapping is
+     * only opened temporarily (for the detection) and is closed again before
+     * this method returns.
+     *
+     * <p>
+     * The result is cached: if the result was already determined and the call
+     * is done with the same password list as before, the result is returned
+     * directly (the result will not change).
+     *
      * @return <code>true</code>, if this partition is a Debian Live persistence
      * partition, <code>false</code> otherwise
      */
     public boolean isPersistencePartition() {
+        return isPersistencePartition(null);
+    }
 
+    /**
+     * returns <code>true</code>, if this partition is a Debian Live persistence
+     * partition, <code>false</code> otherwise
+     *
+     * <p>
+     * If this is a LUKS encrypted partition and the mapping is closed, it is
+     * tried to decrypt with the default LUKS password and then with each of the
+     * given passwords (in order). The label of the partition inside the LUKS
+     * container is then compared (the LUKS container itself has no label). The
+     * mapping is only opened temporarily (for the detection) and is closed
+     * again before this method returns.
+     *
+     * <p>
+     * The result is cached: if the result was already determined and the call
+     * is done with the same password list as before, the result is returned
+     * directly (the result will not change).
+     *
+     * @param dataPartitionPasswords the manually entered passwords for the
+     * encrypted data partition (tried in order after the default password)
+     * @return <code>true</code>, if this partition is a Debian Live persistence
+     * partition, <code>false</code> otherwise
+     */
+    public boolean isPersistencePartition(List<String> dataPartitionPasswords) {
+
+        // shortcut: if the result was already determined and the call is
+        // done with the same password list as before, the result is returned
+        // directly (the result will not change)
+        if ((lastPersistencePartitionResult != null)
+                && Objects.equals(
+                        dataPartitionPasswords,
+                        lastPersistencePartitionPasswords)) {
+            return lastPersistencePartitionResult;
+        }
+
+        // attempt to decrypt a LUKS encrypted partition (default password
+        // first, then the manually entered passwords in order) so that the
+        // label of the partition inside the LUKS container can be read
+        boolean openedMapping = false;
+        if (isLuksEncrypted()) {
+            if (isLuksMappingOpen()) {
+                LOGGER.log(Level.INFO,
+                        "{0} is encrypted but already open",
+                        this);
+            } else {
+                // try the default password first
+                boolean decrypted = false;
+                try {
+                    if (usesDefaultLuksPassword()) {
+                        luksOpen(DEFAULT_LUKS_PASSWORD);
+                        openedMapping = true;
+                        decrypted = true;
+                        LOGGER.log(Level.INFO,
+                                "{0} decrypted with the default password",
+                                this);
+                    }
+                } catch (IOException | InterruptedException ex) {
+                    LOGGER.log(Level.WARNING, "", ex);
+                }
+
+                // then try the manually entered passwords
+                if (!decrypted && dataPartitionPasswords != null) {
+                    for (String password : dataPartitionPasswords) {
+                        if (password == null || password.isEmpty()) {
+                            continue;
+                        }
+                        try {
+                            if (testLuksPassword(0, password)) {
+                                luksOpen(password);
+                                openedMapping = true;
+                                decrypted = true;
+                                LOGGER.log(Level.INFO,
+                                        "{0} decrypted", this);
+                                break;
+                            }
+                        } catch (IOException | InterruptedException ex) {
+                            LOGGER.log(Level.WARNING, "", ex);
+                        }
+                    }
+                }
+
+                if (!decrypted) {
+                    LOGGER.log(Level.INFO,
+                            "could not decrypt {0}", this);
+                }
+            }
+        }
+
+        boolean result = false;
         try {
 
             String tmpIdLabel = DbusTools.getStringProperty(
@@ -821,20 +927,34 @@ public class Partition {
                     "IdLabel");
 
             if (tmpIdLabel.equals(PERSISTENCE_LABEL)) {
-                return true;
-            }
-            for (String legacyLabel : LEGACY_PERSISTENCE_LABELS) {
-                if (tmpIdLabel.equals(legacyLabel)) {
-                    return true;
+                result = true;
+            } else {
+                for (String legacyLabel : LEGACY_PERSISTENCE_LABELS) {
+                    if (tmpIdLabel.equals(legacyLabel)) {
+                        result = true;
+                        break;
+                    }
                 }
             }
-            return false;
 
         } catch (IOException | DBusException ex) {
             LOGGER.log(Level.SEVERE, "", ex);
+        } finally {
+            // close the mapping if this method opened it
+            if (openedMapping) {
+                try {
+                    luksClose();
+                } catch (IOException ex) {
+                    LOGGER.log(Level.WARNING, "", ex);
+                }
+            }
         }
 
-        return false;
+        // cache the result (keyed on the password list)
+        lastPersistencePartitionPasswords = (dataPartitionPasswords == null)
+                ? null : new ArrayList<>(dataPartitionPasswords);
+        lastPersistencePartitionResult = result;
+        return result;
     }
 
     /**
@@ -962,8 +1082,39 @@ public class Partition {
         return "/dev/mapper/" + mappingID;
     }
 
+    /**
+     * closes the LUKS mapping for this partition (if it is open)
+     *
+     * @throws IOException if closing the mapping fails
+     */
+    public void luksClose() throws IOException {
+        ProcessExecutor processExecutor = new ProcessExecutor(true);
+        int returnValue = processExecutor.executeProcess(true, true,
+                "cryptsetup", "luksClose", getLUKSMappingName());
+        if (returnValue != 0) {
+            throw new IOException(
+                    "Could not close LUKS mapping /dev/" + deviceAndNumber);
+        }
+    }
+
     public boolean isLuksEncrypted() {
         return idType.equals("crypto_LUKS");
+    }
+
+    /**
+     * returns <code>true</code>, if the LUKS mapping for this partition is
+     * open, <code>false</code> otherwise
+     *
+     * @return <code>true</code>, if the LUKS mapping for this partition is
+     * open, <code>false</code> otherwise
+     */
+    public boolean isLuksMappingOpen() {
+        try {
+            return !getLUKSMappingName().isEmpty();
+        } catch (IOException ex) {
+            LOGGER.log(Level.WARNING, "", ex);
+            return false;
+        }
     }
 
     public boolean isSecondaryPasswordSet() {

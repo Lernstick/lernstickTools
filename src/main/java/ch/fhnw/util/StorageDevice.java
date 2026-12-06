@@ -124,6 +124,7 @@ public class StorageDevice implements Comparable<StorageDevice> {
     private boolean systemInternal;
     private long size;
     private List<Partition> partitions;
+    private List<String> lastDataPartitionPasswords;
     private EfiUpgradeVariant efiUpgradeVariant;
     private SystemUpgradeVariant systemUpgradeVariant;
     private String noUpgradeReason;
@@ -385,7 +386,7 @@ public class StorageDevice implements Comparable<StorageDevice> {
     public boolean isSystemInternal() {
         return systemInternal;
     }
-    
+
     /**
      * returns <code>true</code>, if this device is a RAID, <code>false</code>
      * otherwise
@@ -418,6 +419,13 @@ public class StorageDevice implements Comparable<StorageDevice> {
     /**
      * returns the list of partitions of this storage device
      *
+     * <p>
+     * <strong>Note:</strong> the detection of the data partition requires a
+     * decrypted data partition (e.g. by calling getPartitions(List) or
+     * getSystemUpgradeVariant(long, List) first). If the data partition is
+     * encrypted and the mapping is closed, the data partition is not detected
+     * and the result is cached.
+     *
      * @return the list of partitions of this storage device
      */
     public synchronized List<Partition> getPartitions() {
@@ -425,20 +433,103 @@ public class StorageDevice implements Comparable<StorageDevice> {
             // create new list
             partitions = new ArrayList<>();
 
-            List<String> partitionStings = DbusTools.getPartitions();
-            Pattern pattern;
-            if (device.startsWith("mmcblk") || device.startsWith("nvme")) {
-                pattern = Pattern.compile(device + "(p\\d+)");
-            } else {
-                pattern = Pattern.compile(device + "(\\d+)");
-            }
-            for (String partitionString : partitionStings) {
-                Matcher matcher = pattern.matcher(partitionString);
-                if (matcher.matches()) {
-                    partitions.add(parsePartition(matcher.group(1)));
-                }
+            for (String numberString : enumeratePartitionNumberStrings()) {
+                partitions.add(parsePartition(numberString));
             }
 
+            LOGGER.log(Level.INFO, "found {0} partitions on {1}",
+                    new Object[]{partitions.size(), device});
+        }
+        return partitions;
+    }
+
+    /**
+     * returns the list of partitions of this storage device. If a LUKS
+     * encrypted partition is found, the detection of the data partition (via
+     * Partition.isPersistencePartition(List)) tries to decrypt it with the
+     * default LUKS password and then with each of the given passwords (in
+     * order). The mapping is only opened temporarily (for the detection) and is
+     * closed again before this method returns. If the partition could not be
+     * decrypted, the mapping is left closed and the data partition is not
+     * detected.
+     *
+     * <p>
+     * The list of partitions is rebuilt whenever the list of given passwords
+     * differs from the list given to the last call. The detection of the data
+     * partition is reset accordingly (it depends on the mapping state), so that
+     * the data partition is re-detected based on the then-current mapping
+     * state. The detection of the EFI partition, the exchange partition and the
+     * system partition is kept (they are not affected by the password list). If
+     * the list of passwords is unchanged and the list of partitions is already
+     * cached, the existing list is simply returned.
+     *
+     * @param dataPartitionPasswords the manually entered passwords for the
+     * encrypted data partition (tried in order after the default password)
+     * @return the list of partitions of this storage device
+     */
+    public synchronized List<Partition> getPartitions(
+            List<String> dataPartitionPasswords) {
+
+        // no passwords given: behave like getPartitions()
+        if (dataPartitionPasswords == null) {
+            return getPartitions();
+        }
+
+        // shortcut: if the list of passwords is unchanged and the list of
+        // partitions is already cached, we can assume that we gain no new
+        // insights and simply return the existing list
+        if ((partitions != null)
+                && dataPartitionPasswords.equals(lastDataPartitionPasswords)) {
+            return partitions;
+        }
+
+        // normalize the list of passwords (defensive copy)
+        List<String> passwords = new ArrayList<>(dataPartitionPasswords);
+
+        // enumerate the partitions without setting the detection fields
+        // (the detection of the data partition requires a decrypted data
+        // partition)
+        List<Partition> foundPartitions = new ArrayList<>();
+        for (String numberString : enumeratePartitionNumberStrings()) {
+            try {
+                Partition partition = Partition.getPartitionFromDevice(
+                        device, numberString);
+                if (partition != null) {
+                    foundPartitions.add(partition);
+                }
+            } catch (DBusException ex) {
+                LOGGER.log(Level.WARNING, "", ex);
+            }
+        }
+
+        // rebuild the partitions list if the passwords differ from the
+        // last call. Note that the updated password list gives no new
+        // insights regarding the EFI partition, the exchange partition
+        // and the system partition, so those detection fields are kept.
+        // Only the detection of the data partition is reset (it depends
+        // on the mapping state), along with the derived upgrade-variant
+        // analysis.
+        if (!passwords.equals(lastDataPartitionPasswords)) {
+            lastDataPartitionPasswords = passwords;
+            partitions = null;
+            dataPartition = null;
+            systemUpgradeVariant = null;
+            noUpgradeReason = null;
+        }
+
+        if (partitions == null) {
+            // create new list with detection. The detection of the data
+            // partition (via Partition.isPersistencePartition(List)) tries
+            // to decrypt a LUKS encrypted partition (with the default
+            // password and then with each of the given passwords) and is
+            // done while the mapping is open, so that the label of the
+            // partition inside the LUKS container can be read. The mapping is
+            // closed again by the detection method before it returns.
+            partitions = new ArrayList<>();
+            for (Partition partition : foundPartitions) {
+                setDetectionFields(partition, passwords);
+                partitions.add(partition);
+            }
             LOGGER.log(Level.INFO, "found {0} partitions on {1}",
                     new Object[]{partitions.size(), device});
         }
@@ -502,15 +593,54 @@ public class StorageDevice implements Comparable<StorageDevice> {
      */
     public synchronized SystemUpgradeVariant getSystemUpgradeVariant(
             long enlargedSystemSize) throws DBusException, IOException {
+        return getSystemUpgradeVariant(enlargedSystemSize, null);
+    }
+
+    /**
+     * returns if and how the system partition on the storage device can be
+     * upgraded
+     *
+     * <p>
+     * If the data partition of this storage device is encrypted, it is first
+     * tried to decrypt with the default LUKS password and then with each of the
+     * given passwords (in order). The first password that works is used to open
+     * the mapping temporarily (for the detection). The mapping is closed again
+     * before this method returns.
+     *
+     * <p>
+     * If the list of given passwords differs from the list given to the last
+     * call, the variant is recomputed.
+     *
+     * @param enlargedSystemSize the enlarged system size
+     * @param dataPartitionPasswords the manually entered passwords for the
+     * encrypted data partition (tried in order after the default password)
+     * @return if and how the storage device can be upgraded
+     * @throws DBusException if a dbus exception occurs
+     * @throws java.io.IOException if determining the size of /home and
+     * /etc/cups fails
+     */
+    public synchronized SystemUpgradeVariant getSystemUpgradeVariant(
+            long enlargedSystemSize, List<String> dataPartitionPasswords)
+            throws DBusException, IOException {
+
+        // if the list of passwords changed, the variant must be recomputed
+        if ((dataPartitionPasswords != null)
+                && !dataPartitionPasswords.equals(lastDataPartitionPasswords)) {
+            systemUpgradeVariant = null;
+        }
 
         // lazy initialization of systemUpgradeVariant
         if (systemUpgradeVariant != null) {
             return systemUpgradeVariant;
         }
 
+        // try to decrypt an encrypted data partition (with the default
+        // LUKS password and then with each of the given passwords) before
+        // the actual upgrade-variant analysis (otherwise the data partition
+        // is not detected and the upgrade is marked as impossible)
         // !!! must be called before the next check, otherwise bootPartition
         // !!! could still be null even when there is one
-        getPartitions();
+        getPartitions(dataPartitionPasswords);
 
         if (systemPartition == null) {
             noUpgradeReason = STRINGS.getString("No_System_Partition_Found");
@@ -529,7 +659,7 @@ public class StorageDevice implements Comparable<StorageDevice> {
         List<String> readOnlyMountPoints = LernstickFileTools.mountAllSquashFS(
                 systemMountInfo.getMountPath());
         systemUpgradeVariant = determineUpgradeVariant(
-                readOnlyMountPoints, enlargedSystemSize);
+                readOnlyMountPoints, enlargedSystemSize, dataPartitionPasswords);
         if (!systemMountInfo.alreadyMounted()) {
             systemPartition.umount();
         }
@@ -628,8 +758,37 @@ public class StorageDevice implements Comparable<StorageDevice> {
         }
     }
 
+    /**
+     * enumerates the partition number strings of this storage device (e.g. "1"
+     * for sda1 or "p3" for nvme0n1p3)
+     *
+     * @return the partition number strings of this storage device
+     */
+    private List<String> enumeratePartitionNumberStrings() {
+        List<String> numberStrings = new ArrayList<>();
+        List<String> partitionStrings = DbusTools.getPartitions();
+        if (partitionStrings == null) {
+            return numberStrings;
+        }
+
+        Pattern pattern;
+        if (device.startsWith("mmcblk") || device.startsWith("nvme")) {
+            pattern = Pattern.compile(device + "(p\\d+)");
+        } else {
+            pattern = Pattern.compile(device + "(\\d+)");
+        }
+        for (String partitionString : partitionStrings) {
+            Matcher matcher = pattern.matcher(partitionString);
+            if (matcher.matches()) {
+                numberStrings.add(matcher.group(1));
+            }
+        }
+        return numberStrings;
+    }
+
     private SystemUpgradeVariant determineUpgradeVariant(
-            List<String> readOnlyMountPoints, long enlargedSystemSize)
+            List<String> readOnlyMountPoints, long enlargedSystemSize,
+            List<String> dataPartitionPasswords)
             throws DBusException, IOException {
 
         MountInfo dataMountInfo = dataPartition.mount();
@@ -757,7 +916,8 @@ public class StorageDevice implements Comparable<StorageDevice> {
                     // right now we can only resize ext partitions
                     if (previousPartition.hasExtendedFilesystem()) {
                         long previousUsedSpace;
-                        if (previousPartition.isPersistencePartition()) {
+                        if (previousPartition.isPersistencePartition(
+                                dataPartitionPasswords)) {
                             previousUsedSpace
                                     = previousPartition.getUsedSpace(true);
                         } else {
@@ -801,8 +961,29 @@ public class StorageDevice implements Comparable<StorageDevice> {
         Partition partition = null;
         try {
             partition = Partition.getPartitionFromDevice(device, numberString);
+            setDetectionFields(partition, null);
+        } catch (NumberFormatException | DBusException exception) {
+            LOGGER.log(Level.WARNING, "", exception);
+        }
+        return partition;
+    }
 
-            if ((dataPartition == null) && partition.isPersistencePartition()) {
+    /**
+     * sets the detection fields of this storage device based on the given
+     * partition
+     *
+     * @param partition the partition to check
+     * @param dataPartitionPasswords the manually entered passwords for the
+     * encrypted data partition (tried in order after the default password)
+     */
+    private void setDetectionFields(Partition partition,
+            List<String> dataPartitionPasswords) {
+        if (partition == null) {
+            return;
+        }
+        try {
+            if ((dataPartition == null)
+                    && partition.isPersistencePartition(dataPartitionPasswords)) {
                 dataPartition = partition;
                 LOGGER.log(Level.INFO, "dataPartition: {0}", dataPartition);
 
@@ -829,10 +1010,9 @@ public class StorageDevice implements Comparable<StorageDevice> {
                 systemPartition = partition;
                 LOGGER.log(Level.INFO, "systemPartition: {0}", systemPartition);
             }
-        } catch (NumberFormatException | DBusException exception) {
+        } catch (DBusException exception) {
             LOGGER.log(Level.WARNING, "", exception);
         }
-        return partition;
     }
 
     private void setDestructiveUpgradeVariant() {
