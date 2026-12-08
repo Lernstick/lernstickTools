@@ -89,6 +89,7 @@ public class Partition {
     private Boolean isBootPartition;
     private Boolean isSystemPartition;
     private Long usedSpace;
+    private List<String> lastUsedSpacePasswords;
     private StorageDevice storageDevice;
     private List<String> lastPersistencePartitionPasswords;
     private Boolean lastPersistencePartitionResult;
@@ -358,8 +359,8 @@ public class Partition {
      * partition is LUKS encrypted and the cleartext ID type could be read;
      * otherwise returns the ID type of the (raw) partition
      *
-     * @return the ID type of the partition inside the LUKS container, or the
-     * ID type of the (raw) partition
+     * @return the ID type of the partition inside the LUKS container, or the ID
+     * type of the (raw) partition
      */
     public String getClearTextIdType() {
         return (clearTextIdType != null) ? clearTextIdType : idType;
@@ -438,81 +439,48 @@ public class Partition {
     /**
      * returns the used space on this partition
      *
+     * <p>
+     * <strong>Note:</strong> if this is a LUKS encrypted partition and the
+     * mapping is closed, this returns "-1" (the password-aware variant must be
+     * used for encrypted partitions).
+     *
      * @param onlyHomeAndCups calculate space only for "/home/user/" and
      * "/etc/cups/"
      * @return the free/usable space on this partition or "-1" if the usable
      * space is unknown
      */
     public synchronized long getUsedSpace(boolean onlyHomeAndCups) {
-        try {
-            if (usedSpace == null) {
+        return getUsedSpace0(null, onlyHomeAndCups);
+    }
 
-                // mount partition
-                MountInfo mountInfo = mount();
-                String mountPath = mountInfo.getMountPath();
-
-                if (mountPath == null) {
-                    LOGGER.log(Level.WARNING, "Can''t determine used space of "
-                            + "/dev/{0} because it couldn''t be mounted",
-                            deviceAndNumber);
-                    return -1l;
-                }
-
-                if (onlyHomeAndCups) {
-                    // in case of an upgrade we would only keep /home/user and
-                    // /etc/cups
-                    long userSize = 0;
-                    long cupsSize = 0;
-                    ProcessExecutor processExecutor = new ProcessExecutor();
-                    Pattern pattern = Pattern.compile("^(\\d+).*");
-                    processExecutor.executeProcess(true, true,
-                            "du", "-sb", mountPath + "/home/user");
-                    String stdOut = processExecutor.getStdOut();
-                    LOGGER.log(Level.INFO, "stdOut = \"{0}\"", stdOut);
-                    Matcher matcher = pattern.matcher(stdOut);
-                    if (matcher.find()) {
-                        String userSizeString = matcher.group(1);
-                        userSize = Long.parseLong(userSizeString);
-                    }
-                    LOGGER.log(Level.INFO, "{0}: userSize = {1}",
-                            new Object[]{toString(), userSize});
-
-                    processExecutor.executeProcess(true, true,
-                            "du", "-sb", mountPath + "/etc/cups");
-                    matcher = pattern.matcher(processExecutor.getStdOut());
-                    if (matcher.find()) {
-                        String userSizeString = matcher.group(1);
-                        cupsSize = Long.parseLong(userSizeString);
-                    }
-                    LOGGER.log(Level.INFO, "{0}: cupsSize = {1}",
-                            new Object[]{toString(), cupsSize});
-                    usedSpace = userSize + cupsSize;
-
-                } else {
-                    // "size" is the size of the partition, the size of the
-                    // file system is a little bit smaller because of the file
-                    // system overhead.
-                    // Therefore we have to use File.getTotalSpace() instead.
-                    File mountPathFile = new File(mountPath);
-                    usedSpace = mountPathFile.getTotalSpace()
-                            - mountPathFile.getFreeSpace();
-                }
-
-                LOGGER.log(Level.INFO, "{0}: usedSpace = {1}",
-                        new Object[]{toString(), usedSpace});
-
-                // cleanup
-                if (!mountInfo.alreadyMounted()) {
-                    umount();
-                }
-            }
-        } catch (DBusExecutionException | DBusException
-                | NumberFormatException | IOException ex) {
-            LOGGER.log(Level.WARNING, "", ex);
-            usedSpace = -1l;
+    /**
+     * returns the used space on this partition
+     *
+     * <p>
+     * If this is a LUKS encrypted partition and the mapping is closed, the
+     * mapping is tried to be opened first (with the default LUKS password and
+     * then with each of the given passwords in order). The mapping is only kept
+     * open as long as needed for the space calculation and is closed again
+     * before this method returns. If the partition could not be decrypted, "-1"
+     * is returned (same as the password-less variant). The result is cached: it
+     * is only recomputed when the list of given passwords differs from the list
+     * given to the last call.
+     *
+     * @param dataPartitionPasswords the manually entered passwords for the
+     * encrypted data partition (tried in order after the default password)
+     * @param onlyHomeAndCups calculate space only for "/home/user/" and
+     * "/etc/cups/"
+     * @return the free/usable space on this partition or "-1" if the usable
+     * space is unknown
+     */
+    public synchronized long getUsedSpace(List<String> dataPartitionPasswords,
+            boolean onlyHomeAndCups) {
+        // if the list of passwords changed, the result must be recomputed
+        if ((dataPartitionPasswords != null)
+                && !dataPartitionPasswords.equals(lastUsedSpacePasswords)) {
+            usedSpace = null;
         }
-
-        return usedSpace;
+        return getUsedSpace0(dataPartitionPasswords, onlyHomeAndCups);
     }
 
     /**
@@ -1463,5 +1431,84 @@ public class Partition {
         } catch (InterruptedException ex2) {
             LOGGER.log(Level.SEVERE, "", ex2);
         }
+    }
+
+    private synchronized long getUsedSpace0(
+            List<String> dataPartitionPasswords, boolean onlyHomeAndCups) {
+        try {
+            if (usedSpace == null) {
+
+                // track the password list used for this computation
+                lastUsedSpacePasswords = (dataPartitionPasswords == null)
+                        ? null : new ArrayList<>(dataPartitionPasswords);
+
+                // mount partition
+                MountInfo mountInfo = (dataPartitionPasswords == null)
+                        ? mount()
+                        : mount(dataPartitionPasswords);
+                String mountPath = mountInfo.getMountPath();
+
+                if (mountPath == null) {
+                    LOGGER.log(Level.WARNING, "Can''t determine used space of "
+                            + "/dev/{0} because it couldn''t be mounted",
+                            deviceAndNumber);
+                    return -1l;
+                }
+
+                if (onlyHomeAndCups) {
+                    // in case of an upgrade we would only keep /home/user and
+                    // /etc/cups
+                    long userSize = 0;
+                    long cupsSize = 0;
+                    ProcessExecutor processExecutor = new ProcessExecutor();
+                    Pattern pattern = Pattern.compile("^(\\d+).*");
+                    processExecutor.executeProcess(true, true,
+                            "du", "-sb", mountPath + "/home/user");
+                    String stdOut = processExecutor.getStdOut();
+                    LOGGER.log(Level.INFO, "stdOut = \"{0}\"", stdOut);
+                    Matcher matcher = pattern.matcher(stdOut);
+                    if (matcher.find()) {
+                        String userSizeString = matcher.group(1);
+                        userSize = Long.parseLong(userSizeString);
+                    }
+                    LOGGER.log(Level.INFO, "{0}: userSize = {1}",
+                            new Object[]{toString(), userSize});
+
+                    processExecutor.executeProcess(true, true,
+                            "du", "-sb", mountPath + "/etc/cups");
+                    matcher = pattern.matcher(processExecutor.getStdOut());
+                    if (matcher.find()) {
+                        String userSizeString = matcher.group(1);
+                        cupsSize = Long.parseLong(userSizeString);
+                    }
+                    LOGGER.log(Level.INFO, "{0}: cupsSize = {1}",
+                            new Object[]{toString(), cupsSize});
+                    usedSpace = userSize + cupsSize;
+
+                } else {
+                    // "size" is the size of the partition, the size of the
+                    // file system is a little bit smaller because of the file
+                    // system overhead.
+                    // Therefore we have to use File.getTotalSpace() instead.
+                    File mountPathFile = new File(mountPath);
+                    usedSpace = mountPathFile.getTotalSpace()
+                            - mountPathFile.getFreeSpace();
+                }
+
+                LOGGER.log(Level.INFO, "{0}: usedSpace = {1}",
+                        new Object[]{toString(), usedSpace});
+
+                // cleanup
+                if (!mountInfo.alreadyMounted()) {
+                    umount();
+                }
+            }
+        } catch (DBusExecutionException | DBusException
+                | NumberFormatException | IOException ex) {
+            LOGGER.log(Level.WARNING, "", ex);
+            usedSpace = -1l;
+        }
+
+        return usedSpace;
     }
 }
