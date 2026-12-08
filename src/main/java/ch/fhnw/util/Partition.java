@@ -1463,7 +1463,7 @@ public class Partition {
                     ProcessExecutor processExecutor = new ProcessExecutor();
                     Pattern pattern = Pattern.compile("^(\\d+).*");
                     processExecutor.executeProcess(true, true,
-                            "du", "-sb", mountPath + "/home/user");
+                            "du", "-sb", mountPath + "/rw/home/user");
                     String stdOut = processExecutor.getStdOut();
                     LOGGER.log(Level.INFO, "stdOut = \"{0}\"", stdOut);
                     Matcher matcher = pattern.matcher(stdOut);
@@ -1475,7 +1475,7 @@ public class Partition {
                             new Object[]{toString(), userSize});
 
                     processExecutor.executeProcess(true, true,
-                            "du", "-sb", mountPath + "/etc/cups");
+                            "du", "-sb", mountPath + "/rw/etc/cups");
                     matcher = pattern.matcher(processExecutor.getStdOut());
                     if (matcher.find()) {
                         String userSizeString = matcher.group(1);
