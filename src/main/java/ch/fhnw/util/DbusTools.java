@@ -20,7 +20,6 @@ import org.freedesktop.dbus.UInt32;
 import org.freedesktop.dbus.UInt64;
 import org.freedesktop.dbus.exceptions.DBusException;
 import org.freedesktop.dbus.exceptions.DBusExecutionException;
-import org.freedesktop.udisks.Device;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NamedNodeMap;
@@ -35,98 +34,32 @@ import org.xml.sax.SAXException;
  */
 public class DbusTools {
 
-    /**
-     * the different known and supported D-Bus versions
-     */
-    public enum DbusVersion {
-
-        /**
-         * version 1
-         */
-        V1,
-        /**
-         * version 2
-         */
-        V2
-    };
-
-    /**
-     * the detected D-Bus version
-     */
-    public static final DbusVersion DBUS_VERSION;
     private static final Logger LOGGER
             = Logger.getLogger(DbusTools.class.getName());
     private static DBusConnection dbusSystemConnection;
-    private static final String BUS_NAME;
-    private static final String DEVICE_OBJECT_PATH;
+    private static final String BUS_NAME = "org.freedesktop.UDisks2";
+    private static final String DEVICE_OBJECT_PATH
+            = "/org/freedesktop/UDisks2/block_devices/";
 
     static {
-        boolean v1found = false;
-        boolean v2found = false;
         try {
             // get system connection
             dbusSystemConnection = DBusConnection.getConnection(
                     DBusConnection.SYSTEM);
 
             // determine udisks version
-            try {
-                // this only works with udisks v1
-                DBus.Properties properties
-                        = dbusSystemConnection.getRemoteObject(
-                                "org.freedesktop.UDisks",
-                                "/org/freedesktop/UDisks",
-                                DBus.Properties.class);
-                String udisksVersion = properties.Get(
-                        "org.freedesktop.UDisks", "DaemonVersion");
-                v1found = true;
-                LOGGER.log(Level.INFO,
-                        "detected UDisks version 1 ({0})", udisksVersion);
-
-            } catch (DBusException | DBusExecutionException ex) {
-                LOGGER.log(Level.INFO, "calling a UDisks 1 method failed with "
-                        + "the following exception:", ex);
-
-                // this only works with udisks v2
-                DBus.Properties properties
-                        = dbusSystemConnection.getRemoteObject(
-                                "org.freedesktop.UDisks2",
-                                "/org/freedesktop/UDisks2/Manager",
-                                DBus.Properties.class);
-                String udisksVersion = properties.Get(
-                        "org.freedesktop.UDisks2.Manager", "Version");
-                v2found = true;
-                LOGGER.log(Level.INFO,
-                        "detected UDisks version 2 ({0})", udisksVersion);
-            }
+            DBus.Properties properties
+                    = dbusSystemConnection.getRemoteObject(
+                            "org.freedesktop.UDisks2",
+                            "/org/freedesktop/UDisks2/Manager",
+                            DBus.Properties.class);
+            String udisksVersion = properties.Get(
+                    "org.freedesktop.UDisks2.Manager", "Version");
+            LOGGER.log(Level.INFO,
+                    "detected UDisks version 2 ({0})", udisksVersion);
         } catch (DBusException | DBusExecutionException ex) {
             LOGGER.log(Level.SEVERE, "unknown/unsupported UDisks version", ex);
         }
-
-        if (v1found) {
-            DBUS_VERSION = DbusVersion.V1;
-            BUS_NAME = "org.freedesktop.UDisks";
-            DEVICE_OBJECT_PATH = "/org/freedesktop/UDisks/devices/";
-        } else if (v2found) {
-            DBUS_VERSION = DbusVersion.V2;
-            BUS_NAME = "org.freedesktop.UDisks2";
-            DEVICE_OBJECT_PATH = "/org/freedesktop/UDisks2/block_devices/";
-        } else {
-            DBUS_VERSION = null;
-            BUS_NAME = null;
-            DEVICE_OBJECT_PATH = null;
-        }
-    }
-
-    /**
-     * returns a dbus Device object for a given device
-     *
-     * @param device the given device (e.g. "sda1")
-     * @return a dbus Device object for a given device
-     * @throws DBusException if a d-bus exception occurs
-     */
-    public static Device getDevice(String device) throws DBusException {
-        return dbusSystemConnection.getRemoteObject(BUS_NAME,
-                DEVICE_OBJECT_PATH + device, Device.class);
     }
 
     /**
@@ -198,24 +131,6 @@ public class DbusTools {
             LOGGER.log(Level.SEVERE, "", ex);
             return false;
         }
-    }
-
-    /**
-     * returns a property of a partition device as a string
-     *
-     * @param device the device to query
-     * @param property the property to query
-     * @return a property of a partition device as a string
-     * @throws DBusException if a d-bus exception occurs
-     */
-    public static String getStringProperty(String device, String property)
-            throws DBusException {
-        String dbusPath = DEVICE_OBJECT_PATH + device;
-        LOGGER.log(Level.INFO, "dbusPath = \"{0}\", property = \"{1}\"",
-                new Object[]{dbusPath, property});
-        DBus.Properties deviceProperties = dbusSystemConnection.getRemoteObject(
-                BUS_NAME, dbusPath, DBus.Properties.class);
-        return deviceProperties.Get(BUS_NAME, property);
     }
 
     /**
@@ -327,43 +242,6 @@ public class DbusTools {
     }
 
     /**
-     * returns a property of a partition device as a list of strings
-     *
-     * @param device the device to query
-     * @param property the property to query
-     * @return a property of a partition device as a list of strings
-     * @throws DBusException if a d-bus exception occurs
-     */
-    public static List<String> getStringListProperty(String device,
-            String property) throws DBusException {
-        String dbusPath = DEVICE_OBJECT_PATH + device;
-        LOGGER.log(Level.INFO, "dbusPath = \"{0}\", property = \"{1}\"",
-                new Object[]{dbusPath, property});
-        DBus.Properties deviceProperties = dbusSystemConnection.getRemoteObject(
-                BUS_NAME, dbusPath, DBus.Properties.class);
-        return deviceProperties.Get(BUS_NAME, property);
-    }
-
-    /**
-     * returns a property of a partition device as a long value
-     *
-     * @param device the device to query
-     * @param property the property to query
-     * @return a property of a partition device as a long value
-     * @throws DBusException if a d-bus exception occurs
-     */
-    public static long getLongProperty(String device, String property)
-            throws DBusException {
-        String dbusPath = DEVICE_OBJECT_PATH + device;
-        LOGGER.log(Level.INFO, "dbusPath = \"{0}\", property = \"{1}\"",
-                new Object[]{dbusPath, property});
-        DBus.Properties deviceProperties = dbusSystemConnection.getRemoteObject(
-                BUS_NAME, dbusPath, DBus.Properties.class);
-        UInt64 value = deviceProperties.Get(BUS_NAME, property);
-        return value.longValue();
-    }
-
-    /**
      * returns a property of a partition device as a long value
      *
      * @param device the device to query
@@ -418,24 +296,6 @@ public class DbusTools {
                 BUS_NAME, objectPath, DBus.Properties.class);
         UInt64 value = properties.Get(interfaceName, property);
         return value.longValue();
-    }
-
-    /**
-     * returns a property of a partition device as a boolean value
-     *
-     * @param device the device to query
-     * @param property the property to query
-     * @return a property of a partition device as a boolean value
-     * @throws DBusException if a d-bus exception occurs
-     */
-    public static Boolean getBooleanProperty(String device, String property)
-            throws DBusException {
-        String dbusPath = DEVICE_OBJECT_PATH + device;
-        LOGGER.log(Level.INFO, "dbusPath = \"{0}\", property = \"{1}\"",
-                new Object[]{dbusPath, property});
-        DBus.Properties deviceProperties = dbusSystemConnection.getRemoteObject(
-                BUS_NAME, dbusPath, DBus.Properties.class);
-        return deviceProperties.Get(BUS_NAME, property);
     }
 
     /**

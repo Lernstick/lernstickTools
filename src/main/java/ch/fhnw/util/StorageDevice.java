@@ -157,71 +157,55 @@ public class StorageDevice implements Comparable<StorageDevice> {
             LOGGER.log(Level.WARNING, "", ex);
         }
 
-        if (DbusTools.DBUS_VERSION == DbusTools.DbusVersion.V1) {
-            vendor = DbusTools.getStringProperty(device, "DriveVendor");
-            model = DbusTools.getStringProperty(device, "DriveModel");
-            revision = DbusTools.getStringProperty(device, "DriveRevision");
-            serial = DbusTools.getStringProperty(device, "DriveSerial");
-            size = DbusTools.getLongProperty(device, "DeviceSize");
-            systemInternal = DbusTools.getBooleanProperty(
-                    device, "DeviceIsSystemInternal");
-            connectionInterface = DbusTools.getStringProperty(
-                    device, "DriveConnectionInterface");
-            isOpticalDisc = DbusTools.getBooleanProperty(
-                    device, "DeviceIsOpticalDisc");
+        try {
+            List<String> interfaceNames
+                    = DbusTools.getDeviceInterfaceNames(device);
+            String blockInterfaceName = "org.freedesktop.UDisks2.Block";
+            if (interfaceNames.contains(blockInterfaceName)) {
+                // query block device specific properties
+                systemInternal = DbusTools.getDeviceBooleanProperty(
+                        device, blockInterfaceName, "HintSystem");
 
-        } else {
-
-            try {
-                List<String> interfaceNames
-                        = DbusTools.getDeviceInterfaceNames(device);
-                String blockInterfaceName = "org.freedesktop.UDisks2.Block";
-                if (interfaceNames.contains(blockInterfaceName)) {
-                    // query block device specific properties
-                    systemInternal = DbusTools.getDeviceBooleanProperty(
-                            device, blockInterfaceName, "HintSystem");
-
-                    // query drive specific properties
-                    String driveObjectPath = DbusTools.getDevicePathProperty(
-                            device, blockInterfaceName, "Drive").toString();
-                    if (driveObjectPath.equals("/")) {
-                        // raid device
-                        raid = true;
-                        Path mdRaidPathProperty
-                                = DbusTools.getDevicePathProperty(
-                                        device, blockInterfaceName, "MDRaid");
-                        String raidObjectPath = mdRaidPathProperty.toString();
-                        String raidInterface = "org.freedesktop.UDisks2.MDRaid";
-                        raidLevel = DbusTools.getStringProperty(
-                                raidObjectPath, raidInterface, "Level");
-                        raidDeviceCount = DbusTools.getIntProperty(
-                                raidObjectPath, raidInterface, "NumDevices");
-                        size = DbusTools.getLongProperty(
-                                raidObjectPath, raidInterface, "Size");
-                    } else {
-                        // non-raid device
-                        String driveInterface = "org.freedesktop.UDisks2.Drive";
-                        vendor = DbusTools.getStringProperty(
-                                driveObjectPath, driveInterface, "Vendor");
-                        model = DbusTools.getStringProperty(
-                                driveObjectPath, driveInterface, "Model");
-                        revision = DbusTools.getStringProperty(
-                                driveObjectPath, driveInterface, "Revision");
-                        serial = DbusTools.getStringProperty(
-                                driveObjectPath, driveInterface, "Serial");
-                        size = DbusTools.getLongProperty(
-                                driveObjectPath, driveInterface, "Size");
-                        connectionInterface = DbusTools.getStringProperty(
-                                driveObjectPath, driveInterface,
-                                "ConnectionBus");
-                        isOpticalDisc = DbusTools.getBooleanProperty(
-                                driveObjectPath, driveInterface, "Optical");
-                    }
+                // query drive specific properties
+                String driveObjectPath = DbusTools.getDevicePathProperty(
+                        device, blockInterfaceName, "Drive").toString();
+                if (driveObjectPath.equals("/")) {
+                    // raid device
+                    raid = true;
+                    Path mdRaidPathProperty
+                            = DbusTools.getDevicePathProperty(
+                                    device, blockInterfaceName, "MDRaid");
+                    String raidObjectPath = mdRaidPathProperty.toString();
+                    String raidInterface = "org.freedesktop.UDisks2.MDRaid";
+                    raidLevel = DbusTools.getStringProperty(
+                            raidObjectPath, raidInterface, "Level");
+                    raidDeviceCount = DbusTools.getIntProperty(
+                            raidObjectPath, raidInterface, "NumDevices");
+                    size = DbusTools.getLongProperty(
+                            raidObjectPath, raidInterface, "Size");
+                } else {
+                    // non-raid device
+                    String driveInterface = "org.freedesktop.UDisks2.Drive";
+                    vendor = DbusTools.getStringProperty(
+                            driveObjectPath, driveInterface, "Vendor");
+                    model = DbusTools.getStringProperty(
+                            driveObjectPath, driveInterface, "Model");
+                    revision = DbusTools.getStringProperty(
+                            driveObjectPath, driveInterface, "Revision");
+                    serial = DbusTools.getStringProperty(
+                            driveObjectPath, driveInterface, "Serial");
+                    size = DbusTools.getLongProperty(
+                            driveObjectPath, driveInterface, "Size");
+                    connectionInterface = DbusTools.getStringProperty(
+                            driveObjectPath, driveInterface,
+                            "ConnectionBus");
+                    isOpticalDisc = DbusTools.getBooleanProperty(
+                            driveObjectPath, driveInterface, "Optical");
                 }
-            } catch (SAXException | IOException
-                    | ParserConfigurationException ex) {
-                LOGGER.log(Level.SEVERE, "", ex);
             }
+        } catch (SAXException | IOException
+                | ParserConfigurationException ex) {
+            LOGGER.log(Level.SEVERE, "", ex);
         }
 
         // little stupid heuristic to determine storage device type
@@ -649,7 +633,24 @@ public class StorageDevice implements Comparable<StorageDevice> {
         }
 
         if (dataPartition == null) {
-            noUpgradeReason = STRINGS.getString("No_Data_Partition_Found");
+            // the data partition could not be detected: either there is no
+            // data partition at all, or an encrypted partition could not be
+            // decrypted (the default password and the entered passwords
+            // were tried and failed)
+            Partition failedPartition = null;
+            for (Partition partition : partitions) {
+                if ((partition != null)
+                        && partition.isLastPersistencePartitionDecryptionFailed()) {
+                    failedPartition = partition;
+                    break;
+                }
+            }
+            if (failedPartition != null) {
+                noUpgradeReason = STRINGS.getString(
+                        "Data_Partition_Decryption_Failed");
+            } else {
+                noUpgradeReason = STRINGS.getString("No_Data_Partition_Found");
+            }
             systemUpgradeVariant = SystemUpgradeVariant.IMPOSSIBLE;
             return systemUpgradeVariant;
         }
@@ -791,164 +792,196 @@ public class StorageDevice implements Comparable<StorageDevice> {
             List<String> dataPartitionPasswords)
             throws DBusException, IOException {
 
-        MountInfo dataMountInfo = dataPartition.mount();
-        String dataMountPoint = dataMountInfo.getMountPath();
+        // if the data partition is LUKS encrypted and its mapping is
+        // closed, open it temporarily (the default password first, then
+        // the manually entered passwords in order) so that the data
+        // partition can be mounted below; the mapping is closed again in
+        // the finally block (but only if this method opened it)
+        boolean openedMapping = dataPartition.tryOpenLuksMapping(
+                dataPartitionPasswords);
 
-        File rwDir = null;
-        File cowDir;
-        if (Files.exists(Paths.get(dataMountPoint, "rw"))
-                && Files.exists(Paths.get(dataMountPoint, "work"))) {
-            // starting with Debian 9
-            rwDir = LernstickFileTools.mountOverlay(
-                    dataMountPoint, readOnlyMountPoints, true);
-            cowDir = new File(rwDir, "merged");
-        } else {
-            // up to Debian 8
-            cowDir = LernstickFileTools.mountAufs(
-                    dataMountPoint, readOnlyMountPoints);
-        }
-
-        long homeSize = getDirectorySize(new File(cowDir, "home"));
-        long cupsSize = getDirectorySize(new File(cowDir, "etc/cups"));
-        long oldDataSize = homeSize + cupsSize;
-        LOGGER.log(Level.INFO, "oldDataSize : {0}",
-                LernstickFileTools.getDataVolumeString(oldDataSize, 1));
-        // add a safety factor for file system overhead
-        long oldDataSizeEnlarged = (long) (oldDataSize * 1.1);
-        LOGGER.log(Level.INFO, "oldDataSizeEnlarged : {0}",
-                LernstickFileTools.getDataVolumeString(
-                        oldDataSizeEnlarged, 1));
-        long dataPartitionSize = dataPartition.getSize();
-        LOGGER.log(Level.INFO, "dataPartitionSize : {0}",
-                LernstickFileTools.getDataVolumeString(dataPartitionSize, 1));
-        // umount all temporary mountpoints
-        LernstickFileTools.umount(cowDir.getPath());
-        for (String readOnlyMountPoint : readOnlyMountPoints) {
-            LernstickFileTools.umount(readOnlyMountPoint);
-        }
-        // remove temporary directories
-        for (String readOnlyMountPoint : readOnlyMountPoints) {
-            File tempDir = new File(readOnlyMountPoint).getParentFile();
-            LOGGER.log(Level.INFO, "recursively deleting {0}", tempDir);
-            LernstickFileTools.recursiveDelete(tempDir, true);
-        }
-        if (rwDir != null) {
-            LernstickFileTools.recursiveDelete(rwDir, true);
-        }
-        if (!dataMountInfo.alreadyMounted()) {
-            dataPartition.umount();
-        }
-
-        if (oldDataSizeEnlarged > dataPartitionSize) {
-            noUpgradeReason = STRINGS.getString("Data_Partition_Too_Small");
-            noUpgradeReason = MessageFormat.format(noUpgradeReason,
-                    LernstickFileTools.getDataVolumeString(
-                            oldDataSizeEnlarged, 1));
+        // if the data partition is encrypted and the mapping is still closed
+        // after the attempt, the partition could not be decrypted
+        if (dataPartition.isLuksEncrypted()
+                && !dataPartition.isLuksMappingOpen()) {
+            noUpgradeReason = STRINGS.getString(
+                    "Data_Partition_Decryption_Failed");
             systemUpgradeVariant = SystemUpgradeVariant.IMPOSSIBLE;
             return systemUpgradeVariant;
         }
 
-        // check partitioning schema
-        if (efiPartition == null) {
-            // old partitioning schema without any efi partition
-            setDestructiveUpgradeVariant();
-            return systemUpgradeVariant;
+        try {
+            MountInfo dataMountInfo = dataPartition.mount();
+            String dataMountPoint = dataMountInfo.getMountPath();
 
-        } else {
-            switch (efiPartition.getNumber()) {
-                case 1:
-                    // fine, current partitioning schema
-                    break;
-                case 2:
-                    if ((exchangePartition != null)
-                            && (exchangePartition.getNumber() == 1)) {
-                        // fine, we have the partitioning schema for
-                        // older, *removable* USB flash drives:
-                        //  1. partition: exchange
-                        //  2. partition: boot
+            File rwDir = null;
+            File cowDir;
+            if (Files.exists(Paths.get(dataMountPoint, "rw"))
+                    && Files.exists(Paths.get(dataMountPoint, "work"))) {
+                // starting with Debian 9
+                rwDir = LernstickFileTools.mountOverlay(
+                        dataMountPoint, readOnlyMountPoints, true);
+                cowDir = new File(rwDir, "merged");
+            } else {
+                // up to Debian 8
+                cowDir = LernstickFileTools.mountAufs(
+                        dataMountPoint, readOnlyMountPoints);
+            }
+
+            long homeSize = getDirectorySize(new File(cowDir, "home"));
+            long cupsSize = getDirectorySize(new File(cowDir, "etc/cups"));
+            long oldDataSize = homeSize + cupsSize;
+            LOGGER.log(Level.INFO, "oldDataSize : {0}",
+                    LernstickFileTools.getDataVolumeString(oldDataSize, 1));
+            // add a safety factor for file system overhead
+            long oldDataSizeEnlarged = (long) (oldDataSize * 1.1);
+            LOGGER.log(Level.INFO, "oldDataSizeEnlarged : {0}",
+                    LernstickFileTools.getDataVolumeString(
+                            oldDataSizeEnlarged, 1));
+            long dataPartitionSize = dataPartition.getSize();
+            LOGGER.log(Level.INFO, "dataPartitionSize : {0}",
+                    LernstickFileTools.getDataVolumeString(dataPartitionSize, 1));
+            // umount all temporary mountpoints
+            LernstickFileTools.umount(cowDir.getPath());
+            for (String readOnlyMountPoint : readOnlyMountPoints) {
+                LernstickFileTools.umount(readOnlyMountPoint);
+            }
+            // remove temporary directories
+            for (String readOnlyMountPoint : readOnlyMountPoints) {
+                File tempDir = new File(readOnlyMountPoint).getParentFile();
+                LOGGER.log(Level.INFO, "recursively deleting {0}", tempDir);
+                LernstickFileTools.recursiveDelete(tempDir, true);
+            }
+            if (rwDir != null) {
+                LernstickFileTools.recursiveDelete(rwDir, true);
+            }
+            if (!dataMountInfo.alreadyMounted()) {
+                // keep the LUKS mapping open: the repartitioning check
+                // below might still need it (the mapping is closed again
+                // in the finally block of this method)
+                dataPartition.umount(true);
+            }
+
+            if (oldDataSizeEnlarged > dataPartitionSize) {
+                noUpgradeReason = STRINGS.getString("Data_Partition_Too_Small");
+                noUpgradeReason = MessageFormat.format(noUpgradeReason,
+                        LernstickFileTools.getDataVolumeString(
+                                oldDataSizeEnlarged, 1));
+                systemUpgradeVariant = SystemUpgradeVariant.IMPOSSIBLE;
+                return systemUpgradeVariant;
+            }
+
+            // check partitioning schema
+            if (efiPartition == null) {
+                // old partitioning schema without any efi partition
+                setDestructiveUpgradeVariant();
+                return systemUpgradeVariant;
+
+            } else {
+                switch (efiPartition.getNumber()) {
+                    case 1:
+                        // fine, current partitioning schema
                         break;
-                    } else {
+                    case 2:
+                        if ((exchangePartition != null)
+                                && (exchangePartition.getNumber() == 1)) {
+                            // fine, we have the partitioning schema for
+                            // older, *removable* USB flash drives:
+                            //  1. partition: exchange
+                            //  2. partition: boot
+                            break;
+                        } else {
+                            // unknown partitioning schema
+                            setDestructiveUpgradeVariant();
+                            return systemUpgradeVariant;
+                        }
+                    default:
                         // unknown partitioning schema
                         setDestructiveUpgradeVariant();
                         return systemUpgradeVariant;
-                    }
-                default:
-                    // unknown partitioning schema
-                    setDestructiveUpgradeVariant();
-                    return systemUpgradeVariant;
+                }
             }
-        }
 
-        // Even though we already know the system partition we need to loop
-        // here because we also need to know the previous partition to
-        // decide if we can repartition the device.
-        long remaining = -1;
-        Partition previousPartition = null;
-        for (Partition partition : partitions) {
-            if (partition.isSystemPartition()) {
-                long partitionSize = partition.getSize();
-                if (LOGGER.isLoggable(Level.INFO)) {
-                    LOGGER.log(Level.INFO,
-                            "enlargedSystemSize: {0}, size of {1}: {2}",
-                            new Object[]{
-                                enlargedSystemSize,
-                                partition.getDeviceAndNumber(),
-                                partitionSize
-                            });
-                }
-                remaining = partitionSize - enlargedSystemSize;
-                LOGGER.log(Level.FINE, "remaining = {0}", remaining);
-                if (remaining >= 0) {
-                    // the new system fits into the current system partition
-                    systemUpgradeVariant = SystemUpgradeVariant.REGULAR;
-                    return systemUpgradeVariant;
-                }
+            // Even though we already know the system partition we need to loop
+            // here because we also need to know the previous partition to
+            // decide if we can repartition the device.
+            long remaining = -1;
+            Partition previousPartition = null;
+            for (Partition partition : partitions) {
+                if (partition.isSystemPartition()) {
+                    long partitionSize = partition.getSize();
+                    if (LOGGER.isLoggable(Level.INFO)) {
+                        LOGGER.log(Level.INFO,
+                                "enlargedSystemSize: {0}, size of {1}: {2}",
+                                new Object[]{
+                                    enlargedSystemSize,
+                                    partition.getDeviceAndNumber(),
+                                    partitionSize
+                                });
+                    }
+                    remaining = partitionSize - enlargedSystemSize;
+                    LOGGER.log(Level.FINE, "remaining = {0}", remaining);
+                    if (remaining >= 0) {
+                        // the new system fits into the current system partition
+                        systemUpgradeVariant = SystemUpgradeVariant.REGULAR;
+                        return systemUpgradeVariant;
+                    }
 
-                // The new system is larger than the current system
-                // partition. Check if repartitioning is possible.
-                //
-                // TODO: more sophisticated checks
-                //  - device with partition gaps
-                //  - expand in both directions
-                //  - ...
-                if ((previousPartition != null)
-                        && (!previousPartition.isExtended())) {
-                    // right now we can only resize ext partitions
-                    if (previousPartition.hasExtendedFilesystem()) {
-                        long previousUsedSpace;
-                        if (previousPartition.isPersistencePartition(
-                                dataPartitionPasswords)) {
-                            previousUsedSpace
-                                    = previousPartition.getUsedSpace(true);
-                        } else {
-                            previousUsedSpace
-                                    = previousPartition.getUsedSpace(false);
-                        }
+                    // The new system is larger than the current system
+                    // partition. Check if repartitioning is possible.
+                    //
+                    // TODO: more sophisticated checks
+                    //  - device with partition gaps
+                    //  - expand in both directions
+                    //  - ...
+                    if ((previousPartition != null)
+                            && (!previousPartition.isExtended())) {
+                        // right now we can only resize ext partitions
+                        if (previousPartition.hasExtendedFilesystem()) {
+                            long previousUsedSpace;
+                            if (previousPartition.isPersistencePartition(
+                                    dataPartitionPasswords)) {
+                                previousUsedSpace
+                                        = previousPartition.getUsedSpace(true);
+                            } else {
+                                previousUsedSpace
+                                        = previousPartition.getUsedSpace(false);
+                            }
 
-                        long usableSpace
-                                = previousPartition.getSize()
-                                - previousUsedSpace;
-                        if (usableSpace > Math.abs(remaining)) {
-                            systemUpgradeVariant
-                                    = SystemUpgradeVariant.REPARTITION;
-                            return systemUpgradeVariant;
+                            long usableSpace
+                                    = previousPartition.getSize()
+                                    - previousUsedSpace;
+                            if (usableSpace > Math.abs(remaining)) {
+                                systemUpgradeVariant
+                                        = SystemUpgradeVariant.REPARTITION;
+                                return systemUpgradeVariant;
+                            }
                         }
                     }
+
+                    // we already found the system partition
+                    // no need to search further
+                    break;
                 }
-
-                // we already found the system partition
-                // no need to search further
-                break;
+                previousPartition = partition;
             }
-            previousPartition = partition;
-        }
 
-        if (remaining < 0) {
-            noUpgradeReason = STRINGS.getString("System_Partition_Too_Small");
-            systemUpgradeVariant = SystemUpgradeVariant.IMPOSSIBLE;
-        }
+            if (remaining < 0) {
+                noUpgradeReason = STRINGS.getString("System_Partition_Too_Small");
+                systemUpgradeVariant = SystemUpgradeVariant.IMPOSSIBLE;
+            }
 
-        return systemUpgradeVariant;
+            return systemUpgradeVariant;
+        } finally {
+            // close the mapping again if this method opened it
+            if (openedMapping) {
+                try {
+                    dataPartition.luksClose();
+                } catch (IOException ex) {
+                    LOGGER.log(Level.WARNING, "", ex);
+                }
+            }
+        }
     }
 
     /**

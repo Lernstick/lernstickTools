@@ -15,7 +15,6 @@ import java.util.regex.Pattern;
 import javax.xml.parsers.ParserConfigurationException;
 import org.freedesktop.dbus.exceptions.DBusException;
 import org.freedesktop.dbus.exceptions.DBusExecutionException;
-import org.freedesktop.udisks.Device;
 import org.xml.sax.SAXException;
 
 /**
@@ -93,6 +92,7 @@ public class Partition {
     private StorageDevice storageDevice;
     private List<String> lastPersistencePartitionPasswords;
     private Boolean lastPersistencePartitionResult;
+    private boolean lastPersistencePartitionDecryptionFailed;
 
     /**
      * creates a new Partition
@@ -159,10 +159,8 @@ public class Partition {
                 new Object[]{Thread.currentThread().getName(),
                     device, numberString});
 
-        // for newer D-BUS versions we have to check, if this device is a
-        // partiton at all
-        if ((DbusTools.DBUS_VERSION == DbusTools.DbusVersion.V1)
-                || (DbusTools.isPartition(device + numberString))) {
+        // we have to check, if this device is a partition at all
+        if (DbusTools.isPartition(device + numberString)) {
             return new Partition(device, numberString);
         } else {
             return null;
@@ -359,27 +357,19 @@ public class Partition {
      */
     public List<String> getMountPaths() throws DBusException, IOException {
 
-        if (DbusTools.DBUS_VERSION == DbusTools.DbusVersion.V1) {
-
-            return DbusTools.getStringListProperty(
-                    deviceAndNumber, "DeviceMountPaths");
-
-        } else {
-
-            List<List> mountPaths = DbusTools.getListListProperty(
-                    getObjectPath(), "org.freedesktop.UDisks2.Filesystem",
-                    "MountPoints");
-            List<String> resultList = new ArrayList<>();
-            for (List mountPath : mountPaths) {
-                // ignore terminating 0 (therefore "- 1")
-                byte[] asBytes = new byte[mountPath.size() - 1];
-                for (int i = 0; i < asBytes.length; i++) {
-                    asBytes[i] = (byte) mountPath.get(i);
-                }
-                resultList.add(new String(asBytes));
+        List<List> mountPaths = DbusTools.getListListProperty(
+                getObjectPath(), "org.freedesktop.UDisks2.Filesystem",
+                "MountPoints");
+        List<String> resultList = new ArrayList<>();
+        for (List mountPath : mountPaths) {
+            // ignore terminating 0 (therefore "- 1")
+            byte[] asBytes = new byte[mountPath.size() - 1];
+            for (int i = 0; i < asBytes.length; i++) {
+                asBytes[i] = (byte) mountPath.get(i);
             }
-            return resultList;
+            resultList.add(new String(asBytes));
         }
+        return resultList;
     }
 
     /**
@@ -557,55 +547,55 @@ public class Partition {
         try {
             String mountPath = null;
             boolean wasMounted = false;
+
+            // a LUKS encrypted partition can only be mounted via its mapper
+            // device, which exists only while the LUKS mapping is open
+            if (isLuksEncrypted() && !isLuksMappingOpen()) {
+                throw new IOException("cannot mount /dev/"
+                        + deviceAndNumber + ": LUKS mapping is closed "
+                        + "(unlock the partition first)");
+            }
+
             List<String> mountPaths = getMountPaths();
             if (mountPaths.isEmpty()) {
 
                 String blockDevice = getBlockDevice();
 
-                if (DbusTools.DBUS_VERSION == DbusTools.DbusVersion.V1) {
+                // creating a Java interface for
+                // org.freedestkop.UDisks2.Filesystem fails, see here:
+                // https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=777241
+                //
+                // So we have to call udisksctl directly.
+                // This utterly sucks but our options are limited...
+                ProcessExecutor processExecutor = new ProcessExecutor();
+                List<String> commands = new ArrayList<>();
+                commands.addAll(Arrays.asList("udisksctl",
+                        "mount", "-b", "/dev/" + blockDevice));
+                if (options.length > 0) {
+                    commands.add("-o");
+                    commands.add(String.join(",", options));
+                }
+                int returnValue = processExecutor.executeProcess(
+                        true, true, commands.toArray(String[]::new));
 
-                    Device udisksDevice = DbusTools.getDevice(blockDevice);
-
-                    mountPath = udisksDevice.FilesystemMount(
-                            "auto", Arrays.asList(options));
-                } else {
-                    // creating a Java interface for
-                    // org.freedestkop.UDisks2.Filesystem fails, see here:
-                    // https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=777241
-                    //
-                    // So we have to call udisksctl directly.
-                    // This utterly sucks but our options are limited...
-
-                    ProcessExecutor processExecutor = new ProcessExecutor();
-                    List<String> commands = new ArrayList<>();
-                    commands.addAll(Arrays.asList("udisksctl",
-                            "mount", "-b", "/dev/" + blockDevice));
-                    if (options.length > 0) {
-                        commands.add("-o");
-                        commands.add(String.join(",", options));
+                if (returnValue == 0) {
+                    String output = processExecutor.getStdOutList().get(0);
+                    // The device can be something like /dev/sda1 for
+                    // plaintext devices or something like /dev/dm-0 for
+                    // mapped LUKS devices.
+                    // Unfortunately, the output is not very stable, in
+                    // Debian 10 it reads:
+                    // Mounted /dev/sda2 at /media/root/persistence.
+                    // In Debian 11 the dot at the end is missing:
+                    // Mounted /dev/sda2 at /media/root/persistence
+                    if (output.endsWith(".")) {
+                        output = output.substring(0, output.length() - 1);
                     }
-                    int returnValue = processExecutor.executeProcess(
-                            true, true, commands.toArray(String[]::new));
-
-                    if (returnValue == 0) {
-                        String output = processExecutor.getStdOutList().get(0);
-                        // The device can be something like /dev/sda1 for
-                        // plaintext devices or something like /dev/dm-0 for
-                        // mapped LUKS devices.
-                        // Unfortunately, the output is not very stable, in
-                        // Debian 10 it reads:
-                        // Mounted /dev/sda2 at /media/root/persistence.
-                        // In Debian 11 the dot at the end is missing:
-                        // Mounted /dev/sda2 at /media/root/persistence
-                        if (output.endsWith(".")) {
-                            output = output.substring(0, output.length() - 1);
-                        }
-                        Pattern pattern = Pattern.compile(
-                                "Mounted /dev/\\p{Graph}+ at (.*)");
-                        Matcher matcher = pattern.matcher(output);
-                        if (matcher.matches()) {
-                            mountPath = matcher.group(1);
-                        }
+                    Pattern pattern = Pattern.compile(
+                            "Mounted /dev/\\p{Graph}+ at (.*)");
+                    Matcher matcher = pattern.matcher(output);
+                    if (matcher.matches()) {
+                        mountPath = matcher.group(1);
                     }
                 }
             } else {
@@ -622,6 +612,50 @@ public class Partition {
         } catch (DBusExecutionException ex) {
             LOGGER.log(Level.WARNING, "", ex);
             throw new DBusException(ex.getMessage());
+        }
+    }
+
+    /**
+     * mounts this partition via dbus/udisks, trying to decrypt the partition
+     * first if it is LUKS encrypted and the mapping is closed: the default LUKS
+     * password is tried first, then each of the given passwords in order
+     *
+     * <p>
+     * If this method opened the LUKS mapping, it is kept open after a
+     * successful mount (the mounted file system depends on the mapping) and is
+     * only closed again if the mount fails. If the decryption attempt fails,
+     * mount() throws (same as the password-less variant).
+     *
+     * @param dataPartitionPasswords the manually entered passwords for the
+     * encrypted data partition (tried in order after the default password)
+     * @param options the mount options
+     * @return the mount information
+     * @throws DBusException if a D-BUS exception occurs
+     * @throws java.io.IOException if an I/O exception occurs
+     */
+    public synchronized MountInfo mount(List<String> dataPartitionPasswords,
+            String... options) throws DBusException, IOException {
+
+        // attempt to decrypt a LUKS encrypted partition (default password
+        // first, then the manually entered passwords in order)
+        boolean openedMapping = tryOpenLuksMapping(dataPartitionPasswords);
+
+        // note: the guard in mount() (LUKS mapping is closed) already covers
+        // the case that the decryption attempt failed
+        try {
+            return mount(options);
+        } catch (DBusException | IOException ex) {
+            // close the mapping if this method opened it (only on failure:
+            // after a successful mount the mounted file system needs the
+            // mapping to stay open)
+            if (openedMapping) {
+                try {
+                    luksClose();
+                } catch (IOException ex2) {
+                    LOGGER.log(Level.WARNING, "", ex2);
+                }
+            }
+            throw ex;
         }
     }
 
@@ -673,30 +707,20 @@ public class Partition {
                         + "    /dev/{1} is mounted on {2}, calling umount...",
                         new Object[]{Thread.currentThread().getName(),
                             blockDevice, mountPaths.get(0)});
-                if (DbusTools.DBUS_VERSION == DbusTools.DbusVersion.V1) {
-                    try {
-                        Device dbusDevice = DbusTools.getDevice(blockDevice);
-                        dbusDevice.FilesystemUnmount(new ArrayList<>());
-                        success = true;
-                    } catch (DBusException | DBusExecutionException ex) {
-                        handleUmountException(ex);
-                    }
+                // creating a Java interface for
+                // org.freedestkop.UDisks2.Filesystem fails, see here:
+                // https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=777241
+                //
+                // So we have to call udisksctl directly.
+                // This utterly sucks but our options are limited...
+                ProcessExecutor processExecutor = new ProcessExecutor();
+                int returnValue = processExecutor.executeProcess(
+                        true, true, "udisksctl", "unmount", "-b",
+                        "/dev/" + blockDevice);
+                if (returnValue == 0) {
+                    success = true;
                 } else {
-                    // creating a Java interface for
-                    // org.freedestkop.UDisks2.Filesystem fails, see here:
-                    // https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=777241
-                    //
-                    // So we have to call udisksctl directly.
-                    // This utterly sucks but our options are limited...
-                    ProcessExecutor processExecutor = new ProcessExecutor();
-                    int returnValue = processExecutor.executeProcess(
-                            true, true, "udisksctl", "unmount", "-b",
-                            "/dev/" + blockDevice);
-                    if (returnValue == 0) {
-                        success = true;
-                    } else {
-                        handleUmountException(new Exception("unmount failed"));
-                    }
+                    handleUmountException(new Exception("unmount failed"));
                 }
             } else {
                 LOGGER.log(Level.INFO, "/dev/{0} was NOT mounted", blockDevice);
@@ -869,88 +893,51 @@ public class Partition {
         // attempt to decrypt a LUKS encrypted partition (default password
         // first, then the manually entered passwords in order) so that the
         // label of the partition inside the LUKS container can be read
-        boolean openedMapping = false;
-        if (isLuksEncrypted()) {
-            if (isLuksMappingOpen()) {
-                LOGGER.log(Level.INFO,
-                        "{0} is encrypted but already open",
-                        this);
-            } else {
-                // try the default password first
-                boolean decrypted = false;
-                try {
-                    if (usesDefaultLuksPassword()) {
-                        luksOpen(DEFAULT_LUKS_PASSWORD);
-                        openedMapping = true;
-                        decrypted = true;
-                        LOGGER.log(Level.INFO,
-                                "{0} decrypted with the default password",
-                                this);
-                    }
-                } catch (IOException | InterruptedException ex) {
-                    LOGGER.log(Level.WARNING, "", ex);
-                }
+        boolean openedMapping = tryOpenLuksMapping(dataPartitionPasswords);
 
-                // then try the manually entered passwords
-                if (!decrypted && dataPartitionPasswords != null) {
-                    for (String password : dataPartitionPasswords) {
-                        if (password == null || password.isEmpty()) {
-                            continue;
-                        }
-                        try {
-                            if (testLuksPassword(0, password)) {
-                                luksOpen(password);
-                                openedMapping = true;
-                                decrypted = true;
-                                LOGGER.log(Level.INFO,
-                                        "{0} decrypted", this);
-                                break;
-                            }
-                        } catch (IOException | InterruptedException ex) {
-                            LOGGER.log(Level.WARNING, "", ex);
-                        }
-                    }
-                }
-
-                if (!decrypted) {
-                    LOGGER.log(Level.INFO,
-                            "could not decrypt {0}", this);
-                }
-            }
-        }
+        // record whether the decryption failed (the partition is LUKS
+        // encrypted and the mapping is closed again after the attempt)
+        boolean decryptionFailed = isLuksEncrypted()
+                && !isLuksMappingOpen();
 
         boolean result = false;
-        try {
 
-            String tmpIdLabel = DbusTools.getStringProperty(
-                    getObjectPath(), "org.freedesktop.UDisks2.Block",
-                    "IdLabel");
+        // only run the "expensive" label check if it is a plaintext partition
+        // or opening the LUKS mapping succeeded
+        if (!isLuksEncrypted() || openedMapping) {
+            try {
 
-            if (tmpIdLabel.equals(PERSISTENCE_LABEL)) {
-                result = true;
-            } else {
-                for (String legacyLabel : LEGACY_PERSISTENCE_LABELS) {
-                    if (tmpIdLabel.equals(legacyLabel)) {
-                        result = true;
-                        break;
+                String tmpIdLabel = DbusTools.getStringProperty(
+                        getObjectPath(), "org.freedesktop.UDisks2.Block",
+                        "IdLabel");
+
+                if (tmpIdLabel.equals(PERSISTENCE_LABEL)) {
+                    result = true;
+                } else {
+                    for (String legacyLabel : LEGACY_PERSISTENCE_LABELS) {
+                        if (tmpIdLabel.equals(legacyLabel)) {
+                            result = true;
+                            break;
+                        }
                     }
                 }
-            }
 
-        } catch (IOException | DBusException ex) {
-            LOGGER.log(Level.SEVERE, "", ex);
-        } finally {
-            // close the mapping if this method opened it
-            if (openedMapping) {
-                try {
-                    luksClose();
-                } catch (IOException ex) {
-                    LOGGER.log(Level.WARNING, "", ex);
+            } catch (IOException | DBusException ex) {
+                LOGGER.log(Level.SEVERE, "", ex);
+            } finally {
+                // close the mapping if this method opened it
+                if (openedMapping) {
+                    try {
+                        luksClose();
+                    } catch (IOException ex) {
+                        LOGGER.log(Level.WARNING, "", ex);
+                    }
                 }
             }
         }
 
         // cache the result (keyed on the password list)
+        lastPersistencePartitionDecryptionFailed = decryptionFailed;
         lastPersistencePartitionPasswords = (dataPartitionPasswords == null)
                 ? null : new ArrayList<>(dataPartitionPasswords);
         lastPersistencePartitionResult = result;
@@ -1088,6 +1075,10 @@ public class Partition {
      * @throws IOException if closing the mapping fails
      */
     public void luksClose() throws IOException {
+        if (!isLuksMappingOpen()) {
+            // nothing to do: the mapping is already closed
+            return;
+        }
         ProcessExecutor processExecutor = new ProcessExecutor(true);
         int returnValue = processExecutor.executeProcess(true, true,
                 "cryptsetup", "luksClose", getLUKSMappingName());
@@ -1115,6 +1106,63 @@ public class Partition {
             LOGGER.log(Level.WARNING, "", ex);
             return false;
         }
+    }
+
+    /**
+     * tries to open the LUKS mapping of this partition: if the partition is
+     * LUKS encrypted and the mapping is closed, the default password is tried
+     * first, then each of the given passwords in order. If the partition is not
+     * LUKS encrypted or the mapping is already open, nothing is done.
+     *
+     * @param dataPartitionPasswords the manually entered passwords for the
+     * encrypted data partition (tried in order after the default password)
+     * @return <code>true</code>, if this method opened the mapping
+     */
+    public boolean tryOpenLuksMapping(List<String> dataPartitionPasswords) {
+        if (!isLuksEncrypted()) {
+            return false;
+        }
+        if (isLuksMappingOpen()) {
+            LOGGER.log(Level.INFO, "{0} is encrypted but already open", this);
+            return false;
+        }
+
+        // try the default password first
+        boolean opened = false;
+        try {
+            if (usesDefaultLuksPassword()) {
+                luksOpen(DEFAULT_LUKS_PASSWORD);
+                opened = true;
+                LOGGER.log(Level.INFO,
+                        "{0} decrypted with the default password", this);
+            }
+        } catch (IOException | InterruptedException ex) {
+            LOGGER.log(Level.WARNING, "", ex);
+        }
+
+        // then try the manually entered passwords
+        if (!opened && (dataPartitionPasswords != null)) {
+            for (String password : dataPartitionPasswords) {
+                if ((password == null) || password.isEmpty()) {
+                    continue;
+                }
+                try {
+                    if (testLuksPassword(0, password)) {
+                        luksOpen(password);
+                        opened = true;
+                        LOGGER.log(Level.INFO, "{0} decrypted", this);
+                        break;
+                    }
+                } catch (IOException | InterruptedException ex) {
+                    LOGGER.log(Level.WARNING, "", ex);
+                }
+            }
+        }
+
+        if (!opened) {
+            LOGGER.log(Level.INFO, "could not decrypt {0}", this);
+        }
+        return opened;
     }
 
     public boolean isSecondaryPasswordSet() {
@@ -1256,6 +1304,17 @@ public class Partition {
         return executor.getStdOut().stripTrailing();
     }
 
+    /**
+     * returns <code>true</code>, if the last persistence-partition detection
+     * failed because the partition could not be decrypted
+     *
+     * @return <code>true</code>, if the last persistence-partition detection
+     * failed because the partition could not be decrypted
+     */
+    boolean isLastPersistencePartitionDecryptionFailed() {
+        return lastPersistencePartitionDecryptionFailed;
+    }
+
     private Partition(String device, String number) throws DBusException {
 
         LOGGER.log(Level.FINE, "\n"
@@ -1269,44 +1328,34 @@ public class Partition {
                 number.substring(number.startsWith("p") ? 1 : 0));
         deviceAndNumber = device + number;
 
-        if (DbusTools.DBUS_VERSION == DbusTools.DbusVersion.V1) {
-            offset = DbusTools.getLongProperty(deviceAndNumber, "PartitionOffset");
-            size = DbusTools.getLongProperty(deviceAndNumber, "PartitionSize");
-            idLabel = DbusTools.getStringProperty(deviceAndNumber, "IdLabel");
-            idType = DbusTools.getStringProperty(deviceAndNumber, "IdType");
-            type = DbusTools.getStringProperty(deviceAndNumber, "PartitionType");
-            isDrive = DbusTools.getBooleanProperty(deviceAndNumber, "DeviceIsDrive");
+        String objectPath = "/org/freedesktop/UDisks2/block_devices/"
+                + deviceAndNumber;
+        String interfacePrefix = "org.freedesktop.UDisks2.";
+        String partitionInterface = interfacePrefix + "Partition";
+        offset = DbusTools.getLongProperty(
+                objectPath, partitionInterface, "Offset");
+        size = DbusTools.getLongProperty(
+                objectPath, partitionInterface, "Size");
+        type = DbusTools.getStringProperty(
+                objectPath, partitionInterface, "Type");
 
-        } else {
-            String objectPath = "/org/freedesktop/UDisks2/block_devices/"
-                    + deviceAndNumber;
-            String interfacePrefix = "org.freedesktop.UDisks2.";
-            String partitionInterface = interfacePrefix + "Partition";
-            offset = DbusTools.getLongProperty(
-                    objectPath, partitionInterface, "Offset");
-            size = DbusTools.getLongProperty(
-                    objectPath, partitionInterface, "Size");
-            type = DbusTools.getStringProperty(
-                    objectPath, partitionInterface, "Type");
+        String blockInterface = interfacePrefix + "Block";
+        idLabel = DbusTools.getStringProperty(
+                objectPath, blockInterface, "IdLabel");
+        idType = DbusTools.getStringProperty(
+                objectPath, blockInterface, "IdType");
 
-            String blockInterface = interfacePrefix + "Block";
-            idLabel = DbusTools.getStringProperty(
-                    objectPath, blockInterface, "IdLabel");
-            idType = DbusTools.getStringProperty(
-                    objectPath, blockInterface, "IdType");
-
-            boolean tmpDrive = false;
-            try {
-                List<String> interfaceNames
-                        = DbusTools.getInterfaceNames(objectPath);
-                tmpDrive = !interfaceNames.contains(
-                        interfacePrefix + "Partition");
-            } catch (IOException | SAXException
-                    | ParserConfigurationException ex) {
-                LOGGER.log(Level.SEVERE, "", ex);
-            }
-            isDrive = tmpDrive;
+        boolean tmpDrive = false;
+        try {
+            List<String> interfaceNames
+                    = DbusTools.getInterfaceNames(objectPath);
+            tmpDrive = !interfaceNames.contains(
+                    interfacePrefix + "Partition");
+        } catch (IOException | SAXException
+                | ParserConfigurationException ex) {
+            LOGGER.log(Level.SEVERE, "", ex);
         }
+        isDrive = tmpDrive;
     }
 
     private String getObjectPath() throws IOException {
