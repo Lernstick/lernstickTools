@@ -334,9 +334,9 @@ public class Partition {
     }
 
     /**
-     * returns the ID type of the partition, e.g. "vfat"
+     * returns the ID type of the partition, e.g. "vfat", "ext4", "btrfs", ...
      *
-     * @return the ID type of the partition, e.g. "vfat"
+     * @return the ID type of the partition, e.g. "vfat", "ext4", "btrfs", ...
      */
     public String getIdType() {
         return idType;
