@@ -93,6 +93,8 @@ public class Partition {
     private List<String> lastPersistencePartitionPasswords;
     private Boolean lastPersistencePartitionResult;
     private boolean lastPersistencePartitionDecryptionFailed;
+    private String clearTextIdLabel;
+    private String clearTextIdType;
 
     /**
      * creates a new Partition
@@ -337,6 +339,30 @@ public class Partition {
      */
     public String getIdType() {
         return idType;
+    }
+
+    /**
+     * returns the label of the partition inside the LUKS container, if the
+     * partition is LUKS encrypted and the cleartext label could be read;
+     * otherwise returns the label of the (raw) partition
+     *
+     * @return the label of the partition inside the LUKS container, or the
+     * label of the (raw) partition
+     */
+    public String getClearTextIdLabel() {
+        return (clearTextIdLabel != null) ? clearTextIdLabel : idLabel;
+    }
+
+    /**
+     * returns the ID type of the partition inside the LUKS container, if the
+     * partition is LUKS encrypted and the cleartext ID type could be read;
+     * otherwise returns the ID type of the (raw) partition
+     *
+     * @return the ID type of the partition inside the LUKS container, or the
+     * ID type of the (raw) partition
+     */
+    public String getClearTextIdType() {
+        return (clearTextIdType != null) ? clearTextIdType : idType;
     }
 
     /**
@@ -890,6 +916,12 @@ public class Partition {
             return lastPersistencePartitionResult;
         }
 
+        // the cleartext label/type are only valid if the label check below
+        // runs; reset the cache in case of a re-detection with different
+        // passwords (or a failed decryption)
+        clearTextIdLabel = null;
+        clearTextIdType = null;
+
         // attempt to decrypt a LUKS encrypted partition (default password
         // first, then the manually entered passwords in order) so that the
         // label of the partition inside the LUKS container can be read
@@ -910,6 +942,21 @@ public class Partition {
                 String tmpIdLabel = DbusTools.getStringProperty(
                         getObjectPath(), "org.freedesktop.UDisks2.Block",
                         "IdLabel");
+
+                // cache the label of the partition inside the LUKS
+                // container (for a plaintext partition this is the same as
+                // the label of the partition itself)
+                clearTextIdLabel = tmpIdLabel;
+
+                // cache the filesystem type of the partition inside the
+                // LUKS container (read on a best-effort basis)
+                try {
+                    clearTextIdType = DbusTools.getStringProperty(
+                            getObjectPath(), "org.freedesktop.UDisks2.Block",
+                            "IdType");
+                } catch (IOException | DBusException ex) {
+                    LOGGER.log(Level.SEVERE, "", ex);
+                }
 
                 if (tmpIdLabel.equals(PERSISTENCE_LABEL)) {
                     result = true;
